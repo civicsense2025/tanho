@@ -114,7 +114,7 @@ export function RichTextEditor({ value, onChange, onUpload, placeholder }: RichT
             <Button type="button" variant="ghost" size="sm" onClick={() => editor.chain().focus().toggleHeading({ level: 3 }).run()} aria-label="Heading 3">H3</Button>
             <Button type="button" variant="ghost" size="sm" onClick={() => editor.chain().focus().toggleBulletList().run()} aria-label="Bullet list">• List</Button>
             <Button type="button" variant="ghost" size="sm" onClick={() => editor.chain().focus().toggleOrderedList().run()} aria-label="Numbered list">1. List</Button>
-            <Button type="button" variant="ghost" size="sm" onClick={() => editor.chain().focus().toggleBlockquote().run()} aria-label="Blockquote">"</Button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => editor.chain().focus().toggleBlockquote().run()} aria-label="Blockquote">&quot;</Button>
             <Button type="button" variant="ghost" size="sm" onClick={() => editor.chain().focus().toggleCodeBlock().run()} aria-label="Code block">{"{ }"}</Button>
             <Button
               type="button"
