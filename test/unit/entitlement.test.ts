@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Entitlement is subscription-only: a reader token proves email ownership, and access is
 // re-checked live against the subscription. The reader token uses a DISTINCT audience from the
@@ -13,6 +13,10 @@ beforeEach(() => {
   process.env.ENTITLEMENT_SECRET = "test-entitlement-secret-at-least-32-characters";
   process.env.ADMIN_SECRET = "a-totally-different-admin-secret-value-here!!";
   getActiveSubscriptionByEmail.mockReset();
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("subscriber tokens", () => {
@@ -60,5 +64,27 @@ describe("verifyPostAccess (subscription-only, live re-check)", () => {
     expect(await verifyPostAccess(undefined)).toBe(false);
     expect(await verifyPostAccess("garbage")).toBe(false);
     expect(getActiveSubscriptionByEmail).not.toHaveBeenCalled();
+  });
+
+  it("requires the configured entitlement price when one is set", async () => {
+    vi.stubEnv("STRIPE_SUBSCRIPTION_PRICE_ID", "price_ent");
+    const { signSubscriberToken, verifyPostAccess } = await import("@/lib/stripe/entitlement");
+    const token = await signSubscriberToken("reader@example.com");
+
+    getActiveSubscriptionByEmail.mockResolvedValue({ id: "sub-1", status: "active", priceId: "price_ent" });
+    expect(await verifyPostAccess(token)).toBe(true);
+
+    getActiveSubscriptionByEmail.mockResolvedValue({ id: "sub-2", status: "active", priceId: "price_other" });
+    expect(await verifyPostAccess(token)).toBe(false);
+
+    getActiveSubscriptionByEmail.mockResolvedValue({ id: "sub-3", status: "active", priceId: null });
+    expect(await verifyPostAccess(token)).toBe(false);
+  });
+
+  it("accepts any active subscription when no entitlement price is configured", async () => {
+    const { signSubscriberToken, verifyPostAccess } = await import("@/lib/stripe/entitlement");
+    const token = await signSubscriberToken("reader@example.com");
+    getActiveSubscriptionByEmail.mockResolvedValue({ id: "sub-1", status: "active", priceId: "price_any" });
+    expect(await verifyPostAccess(token)).toBe(true);
   });
 });

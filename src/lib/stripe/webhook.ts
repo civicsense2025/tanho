@@ -17,6 +17,9 @@ import type { SubscriptionStatus } from "@/lib/db";
  *  - Idempotent: Stripe retries for up to 3 days, so handlers must tolerate re-delivery. Orders
  *    are keyed by checkout-session id and subscriptions by Stripe subscription id, and every
  *    write is an upsert, so a duplicate event is a no-op.
+ *  - Subscription events always re-read the authoritative subscription from Stripe and upsert by
+ *    subscription id, so duplicate or out-of-order deliveries converge on the current provider
+ *    state instead of trusting a possibly stale event payload.
  *  - Entitlement is granted ONLY from a verified checkout.session.completed / invoice.paid, using
  *    trusted metadata — never from client input.
  *
@@ -35,17 +38,91 @@ function mapSubStatus(s: string): SubscriptionStatus {
   return (known as string[]).includes(s) ? (s as SubscriptionStatus) : "incomplete";
 }
 
+type EmailLookup = { ok: true; email: string | null } | { ok: false };
+
+function expandedCustomerEmail(
+  customer: Stripe.Subscription["customer"],
+): { expanded: true; email: string | null } | { expanded: false } {
+  if (customer === null || customer === undefined) return { expanded: true, email: null };
+  if (typeof customer === "string") return { expanded: false };
+  if ("deleted" in customer && customer.deleted) return { expanded: true, email: null };
+  return { expanded: true, email: customer.email ? customer.email.toLowerCase() : null };
+}
+
+/**
+ * Resolves the customer email from the subscription's expanded customer or a live retrieve.
+ * A successful lookup is authoritative — including when the provider reports no email (the
+ * email was removed), which yields `{ ok: true, email: null }`. Only a failed lookup returns
+ * `{ ok: false }` so the caller can keep the previously stored email.
+ */
+async function resolveCustomerEmail(sub: Stripe.Subscription): Promise<EmailLookup> {
+  const direct = expandedCustomerEmail(sub.customer);
+  if (direct.expanded) return { ok: true, email: direct.email };
+  const customerId = typeof sub.customer === "string" ? sub.customer : sub.customer.id;
+  if (!customerId) return { ok: true, email: null };
+  try {
+    const customer = await getStripe().customers.retrieve(customerId);
+    const retrieved = expandedCustomerEmail(customer);
+    return { ok: true, email: retrieved.expanded ? retrieved.email : null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function entitlementPriceId(): string | undefined {
+  return process.env.STRIPE_SUBSCRIPTION_PRICE_ID || process.env.NEXT_PUBLIC_STRIPE_SUBSCRIPTION_PRICE_ID || undefined;
+}
+
+/**
+ * Picks the subscription item that carries the entitlement-bearing price when one is
+ * configured, instead of assuming item zero. Falls back to the first item when no price is
+ * configured (or none matches; verifyPostAccess then rejects a non-matching price).
+ */
+function entitlementItem(sub: Stripe.Subscription): Stripe.SubscriptionItem | undefined {
+  const items = sub.items?.data ?? [];
+  const required = entitlementPriceId();
+  if (required) {
+    const match = items.find((item) => item.price?.id === required);
+    if (match) return match;
+  }
+  return items[0];
+}
+
+function subscriptionPeriodEnd(sub: Stripe.Subscription, item: Stripe.SubscriptionItem | undefined): number | undefined {
+  const itemPeriodEnd = item?.current_period_end;
+  if (typeof itemPeriodEnd === "number") return itemPeriodEnd;
+  const legacy = (sub as unknown as { current_period_end?: number }).current_period_end;
+  return typeof legacy === "number" ? legacy : undefined;
+}
+
+function subscriptionIdFromInvoice(invoice: Stripe.Invoice): string | undefined {
+  const fromParent = invoice.parent?.subscription_details?.subscription;
+  const legacy = (invoice as unknown as { subscription?: string | { id: string } }).subscription;
+  const sub = fromParent ?? legacy;
+  return typeof sub === "string" ? sub : sub?.id;
+}
+
 async function upsertSubscriptionFromStripe(sub: Stripe.Subscription): Promise<void> {
-  const email = (sub as unknown as { customer_email?: string }).customer_email ?? null;
-  const priceId = sub.items?.data?.[0]?.price?.id ?? null;
-  const periodEnd = (sub as unknown as { current_period_end?: number }).current_period_end;
+  const item = entitlementItem(sub);
+  const priceId = item?.price?.id ?? null;
+  const periodEnd = subscriptionPeriodEnd(sub, item);
   const currentPeriodEnd = periodEnd ? new Date(periodEnd * 1000).toISOString() : null;
   const status = mapSubStatus(sub.status);
   const customerId = typeof sub.customer === "string" ? sub.customer : sub.customer.id;
 
   const existing = await getSubscriptionByStripeId(sub.id);
+  // Durable fence: a canceled Stripe subscription is terminal (resubscribing creates a new
+  // subscription id), so a late or racing delivery can never resurrect it.
+  if (existing?.status === "canceled") return;
+  const resolved = await resolveCustomerEmail(sub);
+  const email = resolved.ok ? resolved.email : existing?.customerEmail ?? null;
   if (existing) {
-    await updateSubscription(existing.id, { status, currentPeriodEnd, priceId, customerEmail: email ?? existing.customerEmail });
+    // Never move the paid-through date backwards if a racing delivery carries an older period.
+    const fencedPeriodEnd =
+      existing.currentPeriodEnd && currentPeriodEnd && currentPeriodEnd < existing.currentPeriodEnd
+        ? existing.currentPeriodEnd
+        : currentPeriodEnd ?? existing.currentPeriodEnd ?? null;
+    await updateSubscription(existing.id, { status, currentPeriodEnd: fencedPeriodEnd, priceId, customerEmail: email });
   } else {
     await createSubscription({
       stripeSubscriptionId: sub.id,
@@ -56,6 +133,14 @@ async function upsertSubscriptionFromStripe(sub: Stripe.Subscription): Promise<v
       priceId,
     });
   }
+}
+
+async function reconcileSubscription(subscriptionId: string): Promise<void> {
+  // The subscription id is the durable upsert key and the provider is the source of truth:
+  // re-reading on every delivery means a duplicate or late event writes the current state,
+  // never the stale payload it carried. A retrieve failure rejects so Stripe retries.
+  const sub = await getStripe().subscriptions.retrieve(subscriptionId);
+  await upsertSubscriptionFromStripe(sub);
 }
 
 /** Handles one verified event. Returns quickly; each branch is idempotent. */
@@ -102,18 +187,16 @@ export async function handleEvent(event: Stripe.Event): Promise<void> {
     case "customer.subscription.created":
     case "customer.subscription.updated":
     case "customer.subscription.deleted": {
-      await upsertSubscriptionFromStripe(event.data.object as Stripe.Subscription);
+      const sub = event.data.object as Stripe.Subscription;
+      await reconcileSubscription(sub.id);
       break;
     }
 
     case "invoice.paid": {
       // Subscription renewal — refresh the mirrored subscription's period/status.
-      const invoice = event.data.object as unknown as { subscription?: string | { id: string } };
-      const subId = typeof invoice.subscription === "string" ? invoice.subscription : invoice.subscription?.id;
-      if (subId) {
-        const sub = await getStripe().subscriptions.retrieve(subId);
-        await upsertSubscriptionFromStripe(sub as Stripe.Subscription);
-      }
+      const invoice = event.data.object as Stripe.Invoice;
+      const subId = subscriptionIdFromInvoice(invoice);
+      if (subId) await reconcileSubscription(subId);
       break;
     }
 

@@ -28,6 +28,10 @@ function secret(): Uint8Array {
   return new TextEncoder().encode(s);
 }
 
+function entitlementPriceId(): string | undefined {
+  return process.env.STRIPE_SUBSCRIPTION_PRICE_ID || process.env.NEXT_PUBLIC_STRIPE_SUBSCRIPTION_PRICE_ID || undefined;
+}
+
 /** Issues a short-lived subscriber token proving an email owns an (at-issue-time) active
  * subscription. Access is still re-verified live on each use. */
 export async function signSubscriberToken(email: string, ttl = "7d"): Promise<string> {
@@ -51,15 +55,19 @@ export async function verifySubscriberToken(token: string): Promise<string | nul
 /**
  * Server-side entitlement decision for a paid (subscriber-only) post. Returns true only if the
  * token is a valid subscriber token AND that email still has an active subscription right now —
- * so a canceled subscriber loses access immediately, regardless of token TTL. Callers must
- * default paid content to hidden.
+ * so a canceled subscriber loses access immediately, regardless of token TTL. When an
+ * entitlement-bearing price is configured, the active subscription must be for that price.
+ * Callers must default paid content to hidden.
  */
 export async function verifyPostAccess(token: string | undefined): Promise<boolean> {
   if (!token) return false;
   const email = await verifySubscriberToken(token);
   if (!email) return false;
   const sub = await getActiveSubscriptionByEmail(email);
-  return Boolean(sub);
+  if (!sub) return false;
+  const requiredPrice = entitlementPriceId();
+  if (requiredPrice && sub.priceId !== requiredPrice) return false;
+  return true;
 }
 
 export const ACCESS_COOKIE_NAME = ACCESS_COOKIE;
