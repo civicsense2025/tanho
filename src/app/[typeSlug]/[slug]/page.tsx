@@ -9,6 +9,7 @@ import { JsonLd } from "@/components/JsonLd";
 import { ShareButtons } from "@/components/ShareButtons";
 import { TextLink } from "@/components/ui";
 import { renderRichText } from "@/lib/richtext/renderRichText";
+import { redactPaidEntry } from "@/lib/content-types/paywall";
 import type { Block } from "@/lib/blocks/types";
 import { parseBlocks } from "@/lib/blocks/core/validate";
 
@@ -48,9 +49,13 @@ export default async function GenericEntryPage({ params }: Props) {
   if (!entry || !type) notFound();
 
   // Non-admin only sees published entries.
-  if (entry.status !== "published" && !(await getAdminSession())) notFound();
+  const isAdmin = await getAdminSession();
+  if (entry.status !== "published" && !isAdmin) notFound();
 
-  const data = parseData(entry.data);
+  // Paid posts are gated the same way as on /posts/[slug]: non-admin callers only receive the
+  // body when they have a live subscription entitlement.
+  const visibleEntry = isAdmin ? entry : await redactPaidEntry(entry, type);
+  const data = parseData(visibleEntry.data);
 
   // Render block-list fields via BlockTree, richtext fields via renderRichText, others as plain text.
   const blockFields = parseFields(type.fields).filter((f) => f.kind === "block-list");
