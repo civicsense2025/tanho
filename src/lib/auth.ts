@@ -11,18 +11,20 @@ if (process.env.NODE_ENV === "production") {
 
 const SECRET = new TextEncoder().encode(process.env.ADMIN_SECRET || DEFAULT_SECRET);
 const COOKIE = "admin_token";
+const ADMIN_AUDIENCE = "admin";
 
 export async function signAdminToken(): Promise<string> {
   return new SignJWT({ role: "admin" })
     .setProtectedHeader({ alg: "HS256" })
+    .setAudience(ADMIN_AUDIENCE)
     .setExpirationTime("7d")
     .sign(SECRET);
 }
 
 export async function verifyAdminToken(token: string): Promise<boolean> {
   try {
-    await jwtVerify(token, SECRET);
-    return true;
+    const { payload } = await jwtVerify(token, SECRET, { audience: ADMIN_AUDIENCE });
+    return payload.role === "admin";
   } catch {
     return false;
   }
