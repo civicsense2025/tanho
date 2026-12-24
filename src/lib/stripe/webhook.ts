@@ -35,15 +35,51 @@ function mapSubStatus(s: string): SubscriptionStatus {
   return (known as string[]).includes(s) ? (s as SubscriptionStatus) : "incomplete";
 }
 
+function customerEmailFrom(customer: Stripe.Customer | Stripe.DeletedCustomer | string | null | undefined): string | null {
+  if (!customer || typeof customer === "string") return null;
+  if ("deleted" in customer && customer.deleted) return null;
+  return customer.email ? customer.email.toLowerCase() : null;
+}
+
+async function resolveCustomerEmail(sub: Stripe.Subscription, existingEmail: string | null): Promise<string | null> {
+  const direct = customerEmailFrom(sub.customer);
+  if (direct) return direct;
+  const customerId = typeof sub.customer === "string" ? sub.customer : sub.customer.id;
+  if (customerId) {
+    try {
+      const customer = await getStripe().customers.retrieve(customerId);
+      const retrieved = customerEmailFrom(customer);
+      if (retrieved) return retrieved;
+    } catch {
+      // Fall through to the stored email so a transient Stripe error doesn't erase it.
+    }
+  }
+  return existingEmail ? existingEmail.toLowerCase() : null;
+}
+
+function subscriptionPeriodEnd(sub: Stripe.Subscription): number | undefined {
+  const itemPeriodEnd = sub.items?.data?.[0]?.current_period_end;
+  if (typeof itemPeriodEnd === "number") return itemPeriodEnd;
+  const legacy = (sub as unknown as { current_period_end?: number }).current_period_end;
+  return typeof legacy === "number" ? legacy : undefined;
+}
+
+function subscriptionIdFromInvoice(invoice: Stripe.Invoice): string | undefined {
+  const fromParent = invoice.parent?.subscription_details?.subscription;
+  const legacy = (invoice as unknown as { subscription?: string | { id: string } }).subscription;
+  const sub = fromParent ?? legacy;
+  return typeof sub === "string" ? sub : sub?.id;
+}
+
 async function upsertSubscriptionFromStripe(sub: Stripe.Subscription): Promise<void> {
-  const email = (sub as unknown as { customer_email?: string }).customer_email ?? null;
   const priceId = sub.items?.data?.[0]?.price?.id ?? null;
-  const periodEnd = (sub as unknown as { current_period_end?: number }).current_period_end;
+  const periodEnd = subscriptionPeriodEnd(sub);
   const currentPeriodEnd = periodEnd ? new Date(periodEnd * 1000).toISOString() : null;
   const status = mapSubStatus(sub.status);
   const customerId = typeof sub.customer === "string" ? sub.customer : sub.customer.id;
 
   const existing = await getSubscriptionByStripeId(sub.id);
+  const email = await resolveCustomerEmail(sub, existing?.customerEmail ?? null);
   if (existing) {
     await updateSubscription(existing.id, { status, currentPeriodEnd, priceId, customerEmail: email ?? existing.customerEmail });
   } else {
@@ -108,11 +144,11 @@ export async function handleEvent(event: Stripe.Event): Promise<void> {
 
     case "invoice.paid": {
       // Subscription renewal — refresh the mirrored subscription's period/status.
-      const invoice = event.data.object as unknown as { subscription?: string | { id: string } };
-      const subId = typeof invoice.subscription === "string" ? invoice.subscription : invoice.subscription?.id;
+      const invoice = event.data.object as Stripe.Invoice;
+      const subId = subscriptionIdFromInvoice(invoice);
       if (subId) {
         const sub = await getStripe().subscriptions.retrieve(subId);
-        await upsertSubscriptionFromStripe(sub as Stripe.Subscription);
+        await upsertSubscriptionFromStripe(sub);
       }
       break;
     }
