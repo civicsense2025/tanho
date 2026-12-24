@@ -12,19 +12,34 @@ if (process.env.NODE_ENV === "production") {
 const SECRET = new TextEncoder().encode(process.env.ADMIN_SECRET || DEFAULT_SECRET);
 const COOKIE = "admin_token";
 const ADMIN_AUDIENCE = "admin";
+const ADMIN_ISSUER = "tanho-admin";
+const ADMIN_TOKEN_ALGORITHM = "HS256";
+const ADMIN_TOKEN_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 
 export async function signAdminToken(): Promise<string> {
   return new SignJWT({ role: "admin" })
-    .setProtectedHeader({ alg: "HS256" })
+    .setProtectedHeader({ alg: ADMIN_TOKEN_ALGORITHM })
+    .setIssuer(ADMIN_ISSUER)
     .setAudience(ADMIN_AUDIENCE)
-    .setExpirationTime("7d")
+    .setIssuedAt()
+    .setExpirationTime(Math.floor(Date.now() / 1000) + ADMIN_TOKEN_MAX_AGE_SECONDS)
     .sign(SECRET);
 }
 
 export async function verifyAdminToken(token: string): Promise<boolean> {
   try {
-    const { payload } = await jwtVerify(token, SECRET, { audience: ADMIN_AUDIENCE });
-    return payload.role === "admin";
+    const { payload } = await jwtVerify(token, SECRET, {
+      algorithms: [ADMIN_TOKEN_ALGORITHM],
+      issuer: ADMIN_ISSUER,
+      audience: ADMIN_AUDIENCE,
+      requiredClaims: ["exp", "iat", "iss", "aud"],
+      maxTokenAge: ADMIN_TOKEN_MAX_AGE_SECONDS,
+    });
+    if (payload.role !== "admin") return false;
+    // maxTokenAge bounds how old the token is; this also bounds the lifetime it was minted with.
+    const { exp, iat } = payload;
+    if (typeof exp !== "number" || typeof iat !== "number") return false;
+    return exp > iat && exp - iat <= ADMIN_TOKEN_MAX_AGE_SECONDS;
   } catch {
     return false;
   }
