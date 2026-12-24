@@ -41,7 +41,15 @@ function paidEntry(overrides: Partial<{ status: string; visibility: string }> = 
     scheduledAt: null,
     sortOrder: 0,
     seoTitle: null, seoDescription: null, ogImage: null, canonicalUrl: null, noIndex: 0,
-    data: JSON.stringify({ visibility: overrides.visibility ?? "paid", excerpt: "teaser", body: "<p>the full paid body</p>" }),
+    data: JSON.stringify({
+      visibility: overrides.visibility ?? "paid",
+      subtitle: "teaser subtitle",
+      excerpt: "teaser",
+      coverImage: "/cover.png",
+      body: "<p>the full paid body</p>",
+      secretNotes: "<p>the secret notes field</p>",
+      secretBlocks: [{ type: "text", content: { html: "<p>the secret block content</p>" } }],
+    }),
     createdAt: "", updatedAt: "",
   };
 }
@@ -65,7 +73,13 @@ describe("GET /api/content-entries (list) -- paid post redaction", () => {
     const [entry] = await res.json();
     const data = JSON.parse(entry.data);
     expect(data.body).toBeUndefined();
-    expect(data.excerpt).toBe("teaser"); // non-body fields still shown, matching the page's excerpt behavior
+    expect(data.secretNotes).toBeUndefined();
+    expect(data.secretBlocks).toBeUndefined();
+    // Only the explicit public teaser fields survive redaction.
+    expect(Object.keys(data).sort()).toEqual(["coverImage", "excerpt", "subtitle", "visibility"]);
+    expect(data.excerpt).toBe("teaser");
+    expect(data.subtitle).toBe("teaser subtitle");
+    expect(data.coverImage).toBe("/cover.png");
   });
 
   it("does NOT redact when the caller has a valid, still-active entitlement token", async () => {
@@ -112,7 +126,11 @@ describe("GET /api/content-entries/[id] -- paid post redaction", () => {
     const { GET } = await import("@/app/api/content-entries/[id]/route");
     const res = await GET(new Request("http://localhost/api/content-entries/entry-1") as never, { params: Promise.resolve({ id: "entry-1" }) });
     const entry = await res.json();
-    expect(JSON.parse(entry.data).body).toBeUndefined();
+    const data = JSON.parse(entry.data);
+    expect(data.body).toBeUndefined();
+    expect(data.secretNotes).toBeUndefined();
+    expect(data.secretBlocks).toBeUndefined();
+    expect(data.excerpt).toBe("teaser");
   });
 
   it("does NOT redact when the caller has a valid, still-active entitlement token", async () => {
