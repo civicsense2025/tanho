@@ -3,7 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 // Regression test for a paywall bypass on the generic /[typeSlug]/[slug] route: a paid post
 // is reachable at /post/<slug> as well as /posts/<slug>, and the generic route rendered the
-// entry's richtext fields (including the paid body) without any entitlement check.
+// entry's richtext fields (including the paid body) without any entitlement check. Paid posts
+// are now reduced to an explicit teaser allowlist (subtitle, excerpt, coverImage, visibility)
+// so custom richtext/block-list fields added to the post type are withheld too.
 
 const getContentEntry = vi.fn();
 const getContentTypeBySlug = vi.fn();
@@ -40,6 +42,8 @@ const POST_TYPE = {
     { key: "coverImage", label: "Cover Image", kind: "image" },
     { key: "visibility", label: "Visibility", kind: "select", options: ["public", "paid"] },
     { key: "body", label: "Body", kind: "richtext" },
+    { key: "secretNotes", label: "Secret Notes", kind: "richtext" },
+    { key: "secretBlocks", label: "Secret Blocks", kind: "block-list" },
   ]),
   isBuiltIn: 1,
   sortOrder: 2,
@@ -64,7 +68,15 @@ function postEntry(visibility: string) {
     ogImage: null,
     canonicalUrl: null,
     noIndex: 0,
-    data: JSON.stringify({ visibility, excerpt: "teaser", body: "<p>the full paid body</p>" }),
+    data: JSON.stringify({
+      visibility,
+      subtitle: "teaser subtitle",
+      excerpt: "teaser excerpt",
+      coverImage: "/cover.png",
+      body: "<p>the full paid body</p>",
+      secretNotes: "<p>the secret notes field</p>",
+      secretBlocks: [{ type: "text", content: { html: "<p>the secret block content</p>" } }],
+    }),
     createdAt: "",
     updatedAt: "",
   };
@@ -86,28 +98,44 @@ beforeEach(() => {
 });
 
 describe("generic /[typeSlug]/[slug] route -- paid post gating", () => {
-  it("does not render a paid post's body for an unauthenticated, non-entitled reader", async () => {
+  it("does not render a paid post's body or custom fields for an unauthenticated, non-entitled reader", async () => {
     const html = await renderGenericPost();
     expect(html).toContain("A Paid Post");
     expect(html).not.toContain("the full paid body");
+    expect(html).not.toContain("the secret notes field");
+    expect(html).not.toContain("the secret block content");
   });
 
-  it("renders the body when the reader has a valid, still-active entitlement", async () => {
+  it("does not leak protected values through metadata", async () => {
+    const { generateMetadata } = await import("@/app/[typeSlug]/[slug]/page");
+    const metadata = await generateMetadata({ params: Promise.resolve({ typeSlug: "post", slug: "paid-post" }) });
+    const serialized = JSON.stringify(metadata);
+    expect(serialized).not.toContain("the full paid body");
+    expect(serialized).not.toContain("the secret notes field");
+    expect(serialized).not.toContain("the secret block content");
+  });
+
+  it("renders the body and custom fields when the reader has a valid, still-active entitlement", async () => {
     verifyPostAccess.mockResolvedValue(true);
     cookieGet.mockReturnValue({ value: "valid-token" });
     const html = await renderGenericPost();
     expect(html).toContain("the full paid body");
+    expect(html).toContain("the secret notes field");
+    expect(html).toContain("the secret block content");
   });
 
-  it("renders the body for an admin previewing the entry", async () => {
+  it("renders the body and custom fields for an admin previewing the entry", async () => {
     getAdminSession.mockResolvedValue(true);
     const html = await renderGenericPost();
     expect(html).toContain("the full paid body");
+    expect(html).toContain("the secret notes field");
+    expect(html).toContain("the secret block content");
   });
 
-  it("renders a public post's body without entitlement", async () => {
+  it("renders a public post's body and custom fields without entitlement", async () => {
     getContentEntry.mockResolvedValue(postEntry("public"));
     const html = await renderGenericPost();
     expect(html).toContain("the full paid body");
+    expect(html).toContain("the secret notes field");
   });
 });
